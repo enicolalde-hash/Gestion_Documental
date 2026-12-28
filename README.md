@@ -76,7 +76,7 @@ Guarda el resultado en `SESSION_SECRET`. Usa valores diferentes para cada entorn
 
 ### Segundo factor de administradores
 
-Configura una semilla diferente de 20 bytes para cada administrador. Usa una terminal privada dentro de backend-node después de instalar las dependencias.
+Para cuentas nuevas usa el [alta por QR](ALTA_ADMINISTRADORES.md) desde la pestaña Usuarios. Los siguientes pasos corresponden al administrador inicial y a cuentas anteriores. Configura una semilla diferente de 20 bytes para cada una. Usa una terminal privada dentro de backend-node después de instalar las dependencias.
 
 ```sh
 node -e "console.log(new (require('otpauth').Secret)({size:20}).base32)"

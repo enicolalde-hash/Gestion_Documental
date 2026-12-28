@@ -70,7 +70,8 @@ before(async () => {
 });
 after(async () => {
   if (server) server.close();
-  const ids = [user, admin, lector];
+  const ids = [user, admin, lector, 'qr' + suffix, 'aux' + suffix];
+  await pool.query('DELETE FROM gd_autenticadores WHERE uid IN(SELECT id FROM usuarios WHERE usuario_cedula IN (?))', [ids]);
   await pool.query('DELETE FROM gd_sesiones WHERE uid IN(SELECT id FROM usuarios WHERE usuario_cedula IN (?))', [
     ids,
   ]);
@@ -194,4 +195,53 @@ test('Aislamiento de la cola, purga en cierre y caducidad', async () => {
     [lector],
   );
   await api(reader, 'GET', '/api/auth/sesion', null, 401);
+});
+
+test('Alta de administrador con QR, cancelación, caducidad y acceso con el nuevo factor', async (t) => {
+  const QR = require('qrcode-terminal/vendor/QRCode');
+  const add = t.mock.method(QR.prototype, 'addData');
+  const usuario = 'qr' + suffix;
+  const clave = crypto.randomBytes(24).toString('base64url');
+  const body = { usuario, contrasena: clave, rol: 'administrador', claveAdmin: password };
+  const crear = (status = 202) => api(root, 'POST', '/api/usuarios', body, status);
+  const confirmar = (ticket, codigo, status) =>
+    api(root, 'POST', '/api/usuarios/alta/confirmar', { ticket, codigo }, status);
+  const existe = async () => (await pool.execute('SELECT id FROM usuarios WHERE usuario_cedula=?', [usuario]))[0].length;
+  const otro = { cookie: '' };
+  await api(otro, 'POST', '/api/usuarios', body, 401);
+  await api(root, 'POST', '/api/usuarios', { ...body, claveAdmin: '' }, 403);
+  const primera = await crear();
+  assert.equal(await existe(), 0);
+  assert(primera.qr.length > 20 && primera.qr.every((f) => /^[01]+$/.test(f) && f.length === primera.qr.length));
+  await api(root, 'POST', '/api/usuarios/alta/cancelar', { ticket: primera.ticket }, 204);
+  await confirmar(primera.ticket, '', 409);
+  const vieja = await crear();
+  await pool.execute('UPDATE gd_altas_admin SET vence=UTC_TIMESTAMP()-INTERVAL 1 SECOND WHERE referencia=?',
+    [require('../services/tokens').digest(vieja.ticket)]);
+  await confirmar(vieja.ticket, '', 409);
+  const limitada = await crear();
+  for (let i = 0; i < 5; i++) await confirmar(limitada.ticket, 'x', i < 4 ? 422 : 409);
+  assert.equal(await existe(), 0);
+  const alta = await crear();
+  const appOtp = OTP.URI.parse(add.mock.calls.at(-1).arguments[0]);
+  assert.equal(appOtp.label, usuario);
+  assert(!JSON.stringify(alta).includes(appOtp.secret.base32));
+  const codigo = appOtp.generate();
+  await confirmar(alta.ticket, codigo, 201);
+  await confirmar(alta.ticket, codigo, 409);
+  assert.equal(await existe(), 1);
+  const [[a]] = await pool.execute(
+    'SELECT a.secreto FROM gd_autenticadores a JOIN usuarios u ON u.id=a.uid WHERE u.usuario_cedula=?', [usuario]);
+  assert(!a.secreto.includes(appOtp.secret.base32));
+  await login(otro, usuario, clave, '', 401);
+  await login(otro, usuario, clave, codigo, 401);
+  const siguiente = appOtp.generate({ timestamp: Date.now() + 30000 });
+  assert((await login(otro, usuario, clave, siguiente)).debeCambiarClave);
+  await api(otro, 'GET', '/api/usuarios', null, 403);
+  const tercero = 'aux' + suffix;
+  await pool.execute(
+    "INSERT INTO usuarios(usuario_cedula,correo,contrasena,rol,activo) VALUES (?,?,?,'administrador',1)",
+    [tercero, tercero + '@example.invalid', await hash(password)]);
+  const lleno = await api(root, 'POST', '/api/usuarios', { ...body, usuario: 'extra' + suffix }, 409);
+  assert.match(lleno.mensaje, /tres administradores/);
 });

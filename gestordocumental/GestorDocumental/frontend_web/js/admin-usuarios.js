@@ -173,7 +173,7 @@
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        console.error(`❌ [${metodo} ${url}] Error ${resp.status}:`, data);
+        console.error(`Error HTTP ${resp.status} al guardar la cuenta`);
         return { ok: false, motivo: data.mensaje || `Error HTTP ${resp.status}` };
       }
       return { ok: true, data };
@@ -276,7 +276,7 @@
         .map(
           (u, idx) => `
             <div class="admin-user-row">
-                <input type="text" readonly data-edit-user="${idx}" value="${u.usuario_cedula || u.usuario || ''}" placeholder="Usuario" class="admin-input-row" />
+                <input type="text" readonly data-edit-user="${idx}" placeholder="Usuario" class="admin-input-row" />
                 <input type="password" autocomplete="new-password" data-edit-pass="${idx}" placeholder="Clave nueva (15 o más)" class="admin-input-row" />
                 <button type="button" data-save-idx="${idx}" class="admin-btn-save">Guardar</button>
                 <button type="button" data-del-idx="${idx}" class="admin-btn-delete">${Number(u.activo) ? 'Desactivar' : 'Activar'}</button>
@@ -289,9 +289,11 @@
       `
             <div class="admin-modal-card">
                 <div class="admin-modal-header">
-                    <h3 class="admin-modal-title">Administración de Usuarios - MySQL</h3>
+                    <h3 class="admin-modal-title">Administración de usuarios</h3>
                     <button type="button" id="btnCerrarPestanaUsuarios" class="admin-btn-close">Cerrar</button>
                 </div>
+                <div id="gdFormUsuarios">
+                <div class="gd-cupo">Administradores activos <b>${lista.filter(u => u.rol === 'administrador' && Number(u.activo)).length} de 3</b></div>
                 <div class="admin-create-grid">
                     <input type="text" id="nuevoUsuarioNombre" placeholder="Nombre de usuario" class="admin-input-dark" />
                     <input type="password" id="nuevoUsuarioClave" placeholder="Clave inicial (15 o más)" class="admin-input-dark" />
@@ -302,7 +304,22 @@
                     </select>
                     <button type="button" id="btnCrearUsuarioAdmin" class="admin-btn-create">Crear</button>
                 </div>
+                <label class="gd-revalidar" hidden>Tu contraseña de administrador
+                    <input type="password" id="gdClaveAdmin" autocomplete="current-password" class="admin-input-dark" />
+                </label>
+                <p id="gdAvisoAlta" role="status"></p>
                 <div class="admin-list-scroll">${itemsHtml}</div>
+                </div>
+                <div id="gdAltaQr" hidden>
+                  <h4>Vincular autenticador de <strong></strong></h4>
+                  <p>La persona que usará esta cuenta debe escanear el QR con su autenticador. El QR vence en 5 minutos. Evita compartirlo o guardarlo.</p>
+                  <canvas aria-label="Código QR privado para vincular la cuenta"></canvas>
+                  <label for="gdCodigoAlta">Código del teléfono de la cuenta nueva</label>
+                  <input id="gdCodigoAlta" type="text" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="off" />
+                  <p role="alert"></p>
+                  <div><button id="gdCancelarAlta" type="button" class="admin-btn-close">Cancelar</button>
+                  <button id="gdConfirmarAlta" type="button" class="admin-btn-create">Confirmar y crear</button></div>
+                </div>
             </div>
         `,
       modal.tagName,
@@ -310,28 +327,150 @@
 
     document.body.appendChild(modal);
 
-    document.getElementById('btnCerrarPestanaUsuarios').onclick = () => modal.remove();
+    modal.querySelectorAll('[data-edit-user]').forEach((input, i) => {
+      input.value = lista[i].usuario_cedula;
+      input.title = lista[i].rol;
+    });
+    const crear = modal.querySelector('#btnCrearUsuarioAdmin');
+    const rolNuevo = modal.querySelector('#nuevoUsuarioRol');
+    const claveActual = modal.querySelector('#gdClaveAdmin');
+    const mensaje = modal.querySelector('#gdAvisoAlta');
+    const vista = modal.querySelector('#gdFormUsuarios');
+    const panel = modal.querySelector('#gdAltaQr');
+    const codigo = modal.querySelector('#gdCodigoAlta');
+    const confirmar = modal.querySelector('#gdConfirmarAlta');
+    const cancelar = modal.querySelector('#gdCancelarAlta');
+    const cerrar = modal.querySelector('#btnCerrarPestanaUsuarios');
+    const activos = lista.filter((u) => Number(u.activo) && u.rol === 'administrador').length;
+    let ticket = '';
+    let timer;
+    function actualizarRol() {
+      const admin = rolNuevo.value === 'administrador';
+      const lleno = admin && activos >= 3;
+      mensaje.textContent = lleno
+        ? 'Ya hay tres administradores activos. Desactiva una cuenta que no se utilice o elige otro rol.'
+        : admin ? 'La persona nueva debe tener su teléfono a mano para escanear el QR.' : '';
+      claveActual.parentElement.hidden = !admin || lleno;
+      claveActual.value = '';
+      crear.textContent = admin ? 'Generar QR' : 'Crear';
+      crear.disabled = lleno;
+    }
+    rolNuevo.onchange = actualizarRol;
+    actualizarRol();
 
-    document.getElementById('btnCrearUsuarioAdmin').onclick = async () => {
-      if (!esAdminSeguro()) {
-        return alert('⚠ Solo el administrador puede crear usuarios.');
+    function limpiarAlta(anular) {
+      clearTimeout(timer);
+      const anterior = ticket;
+      ticket = '';
+      codigo.value = '';
+      panel.hidden = true;
+      vista.hidden = false;
+      panel.querySelector('canvas').width = 1;
+      if (anular && anterior) {
+        fetchConTimeout('/api/usuarios/alta/cancelar', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ticket: anterior }),
+        }).catch(() => {});
       }
-      const usuario_cedula = (document.getElementById('nuevoUsuarioNombre')?.value || '').trim();
-      const contrasena = document.getElementById('nuevoUsuarioClave')?.value || '';
-      const rol = document.getElementById('nuevoUsuarioRol')?.value || 'usuario';
-      const correo = `${usuario_cedula.toLowerCase().replace(/\s+/g, '')}@gestor.local`;
+    }
+    cerrar.onclick = () => { limpiarAlta(true); modal.remove(); };
+    cancelar.onclick = () => { limpiarAlta(true); actualizarRol(); crear.focus(); };
 
-      if (!usuario_cedula || !contrasena) return alert('Ingresa usuario y clave.');
-
-      const resPost = await enviarUsuarioMysql('POST', { usuario_cedula, correo, contrasena, rol, activo: 1 });
-      if (!resPost.ok) {
-        return alert(`⚠ No se pudo crear en MySQL (${resPost.motivo}).`);
-      }
-
+    function mostrarQR(data) {
+      const canvas = panel.querySelector('canvas');
+      const n = data.qr.length;
+      const escala = 5;
+      canvas.width = canvas.height = (n + 8) * escala;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = 'black';
+      data.qr.forEach((fila, y) => {
+        for (let x = 0; x < n; x++)
+          if (fila[x] === '1') ctx.fillRect((x + 4) * escala, (y + 4) * escala, escala, escala);
+      });
+      ticket = data.ticket;
+      panel.querySelector('strong').textContent = data.usuario;
+      panel.querySelector('[role="alert"]').textContent = '';
+      vista.hidden = true;
+      panel.hidden = false;
+      codigo.focus();
+      timer = setTimeout(() => {
+        limpiarAlta(true);
+        mensaje.textContent = 'El QR venció. Genera uno nuevo para continuar.';
+      }, 300000);
+    }
+    async function terminar(alta) {
+      limpiarAlta(false);
       invalidarCacheUsuarios();
       modal.remove();
       await window.abrirPestanaUnicaUsuariosAdmin(true);
-      alert('✔ Usuario creado en MySQL.');
+      alert(alta ? 'Administrador creado. Para ingresar espera al siguiente código y cambia la clave inicial.'
+        : 'Usuario creado. Deberá cambiar su clave al ingresar.');
+    }
+
+    confirmar.onclick = async () => {
+      const aviso = panel.querySelector('[role="alert"]');
+      if (!ticket || confirmar.disabled) return;
+      if (!/^\d{6}$/.test(codigo.value.trim())) {
+        aviso.textContent = 'Ingresa los seis dígitos de la aplicación.';
+        return;
+      }
+      confirmar.disabled = cancelar.disabled = cerrar.disabled = true;
+      try {
+        const r = await fetchConTimeout('/api/usuarios/alta/confirmar', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ticket, codigo: codigo.value.trim() }),
+        });
+        const datos = await r.json();
+        if (r.status === 201) return terminar(true);
+        if (r.status === 422) {
+          aviso.textContent = datos.mensaje;
+          codigo.value = '';
+          codigo.focus();
+        } else {
+          limpiarAlta(true);
+          mensaje.textContent = datos.mensaje || 'No se pudo confirmar el alta.';
+        }
+      } catch {
+        aviso.textContent = 'No se recibió respuesta. Revisa la lista de usuarios antes de repetir el alta.';
+      } finally {
+        confirmar.disabled = cancelar.disabled = cerrar.disabled = false;
+      }
+    };
+    codigo.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); confirmar.click(); }
+    };
+    crear.onclick = async () => {
+      if (crear.disabled || !esAdminSeguro()) return;
+      const usuario = modal.querySelector('#nuevoUsuarioNombre').value.trim();
+      const clave = modal.querySelector('#nuevoUsuarioClave');
+      const rol = rolNuevo.value;
+      if (!usuario || !clave.value) {
+        mensaje.textContent = 'Ingresa el usuario y su contraseña inicial.';
+        return;
+      }
+      if (rol === 'administrador' && !claveActual.value) {
+        mensaje.textContent = 'Confirma tu contraseña de administrador para generar el QR.';
+        claveActual.focus();
+        return;
+      }
+      crear.disabled = cerrar.disabled = rolNuevo.disabled = true;
+      try {
+        const payload = { usuario_cedula: usuario, contrasena: clave.value, rol, activo: 1 };
+        if (rol === 'administrador') payload.claveAdmin = claveActual.value;
+        const result = await enviarUsuarioMysql('POST', payload);
+        if (!result.ok) {
+          mensaje.textContent = result.motivo;
+          return;
+        }
+        clave.value = '';
+        if (result.data.status === 'pendiente') mostrarQR(result.data);
+        else await terminar(false);
+      } finally {
+        claveActual.value = '';
+        crear.disabled = cerrar.disabled = rolNuevo.disabled = false;
+      }
     };
 
     modal.querySelectorAll('[data-save-idx]').forEach((btn) => {

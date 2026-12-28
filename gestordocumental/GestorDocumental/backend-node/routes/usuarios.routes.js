@@ -1,9 +1,10 @@
 const express = require('express');
 const { pool, transaction } = require('../config/db');
-const { FRONTEND_URL, CORREO_ADMIN_DESTINO, ROLES_VALIDOS, ES_PRODUCCION, TOTP } = require('../config/env');
+const { FRONTEND_URL, CORREO_ADMIN_DESTINO, ROLES_VALIDOS } = require('../config/env');
 const { randomToken, digest, hashearClaveParaBase, passwordOK } = require('../services/tokens');
 const { registrarAuditoria } = require('../services/auditoria');
 const { exigirSesionEnBase, exigirRol, limitar } = require('../middleware/seguridad');
+const altas = require('../services/alta-admin');
 const mail = require('../services/correo');
 const validId = (s) => typeof s === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(s);
 const validEmail = (s) => s.length <= 254 && /^[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(s);
@@ -50,14 +51,10 @@ module.exports = function () {
         res,
         'Usa una clave de al menos 15 caracteres, con al menos cinco diferentes, y como máximo 72 bytes.',
       );
-    if (rol === 'administrador' && ES_PRODUCCION && !Object.hasOwn(TOTP, user))
-      return error(res, 'Configura primero el segundo factor de esta cuenta.');
-    if (rol === 'administrador' && activo) {
-      const [[n]] = await pool.execute(
-        "SELECT COUNT(*) AS total FROM usuarios WHERE rol='administrador' AND activo=1 AND id<>?",
-        [edit ? id : 0],
-      );
-      if (n.total >= 3) return error(res, 'Máximo de tres administradores activos.');
+    if (!edit && rol === 'administrador') {
+      const email = String(b.correo || user + '@gestor.local').toLowerCase();
+      if (!validEmail(email) || !activo) return error(res);
+      return altas.iniciarAlta(req, res, user, email, pw);
     }
     const hash = pw ? await hashearClaveParaBase(pw) : null;
     let uid = id;
@@ -65,10 +62,14 @@ module.exports = function () {
       if (id === req.sesion.uid && (rol !== 'administrador' || !activo || pw))
         return error(res, 'Para tu cuenta utiliza Cambiar contraseña.');
       const updated = await transaction(async (db) => {
+        if (rol === 'administrador' && activo && !(await altas.hayCupo(db, id))) return 'lleno';
         const [[old]] = await db.execute('SELECT usuario_cedula,rol,activo FROM usuarios WHERE id=? FOR UPDATE', [
           id,
         ]);
         if (!old || old.usuario_cedula !== user) return false;
+        if (rol === 'administrador' && old.rol !== rol) return 'promocion';
+        if (rol === 'administrador' && activo && !(await altas.buscarSecreto({ id, ...old }, db)))
+          return 'sinFactor';
         await db.execute(
           'UPDATE usuarios SET rol=?,activo=?' +
             (hash ? ',contrasena=?,debe_cambiar_clave=1' : '') +
@@ -79,6 +80,9 @@ module.exports = function () {
           await db.execute('DELETE FROM gd_sesiones WHERE uid=?', [id]);
         return true;
       });
+      if (updated === 'lleno') return error(res, altas.lleno, 409);
+      if (updated === 'promocion') return error(res, 'Crea una cuenta de administrador con su propio QR.');
+      if (updated === 'sinFactor') return error(res, 'Esta cuenta anterior requiere un autenticador configurado.');
       if (!updated) return error(res, 'El identificador del propietario es permanente.');
     } else {
       const email = String(b.correo || user + '@gestor.local').toLowerCase();
@@ -92,7 +96,12 @@ module.exports = function () {
     await registrarAuditoria(req, edit ? 'USUARIO_ACTUALIZAR' : 'USUARIO_CREAR', String(uid), rol);
     res.status(edit ? 200 : 201).json({ status: 'success', id: uid, usuario_cedula: user, activo, rol });
   }
-  router.post('/usuarios', ...admin, guardar);
+  const porAdmin = (req) => req.sesion.uid;
+  const limitarAltas = limitar('alta-admin', 8, porAdmin);
+  router.post('/usuarios', ...admin, (req, res, next) =>
+    req.body?.rol === 'administrador' ? limitarAltas(req, res, next) : next(), guardar);
+  router.post('/usuarios/alta/confirmar', ...admin, limitar('confirmar-admin', 20, porAdmin), altas.confirmar);
+  router.post('/usuarios/alta/cancelar', ...admin, altas.cancelar);
   router.put('/usuarios/:id', ...admin, guardar);
   router.delete('/usuarios/:id', ...admin, async (req, res) => {
     const id = Number(req.params.id);
