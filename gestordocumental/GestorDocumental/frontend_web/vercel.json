@@ -3,6 +3,10 @@
   "outputDirectory": "proxy-dist",
   "rewrites": [
     {
+      "source": "/",
+      "destination": "https://gesti-n-documento.onrender.com/login.html"
+    },
+    {
       "source": "/:path*",
       "destination": "https://gesti-n-documento.onrender.com/:path*"
     }
