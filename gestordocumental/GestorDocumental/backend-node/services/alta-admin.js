@@ -3,7 +3,8 @@ const crypto = require('node:crypto');
 const { Secret, TOTP } = require('otpauth');
 const QR = require('qrcode-terminal/vendor/QRCode');
 const { pool, transaction } = require('../config/db');
-const { SESSION_SECRET, TOTP: anteriores } = require('../config/env');
+const mail = require('./correo');
+const { FRONTEND_URL, SESSION_SECRET, TOTP: anteriores } = require('../config/env');
 const { randomToken, digest, verificarClaveContraBase, hashearClaveParaBase, segundoFactor } = require('./tokens');
 const { registrarAuditoria } = require('./auditoria');
 
@@ -28,6 +29,10 @@ async function prepararTablas() {
   // Actualización aditiva. El servicio no necesita permisos DDL después del primer arranque.
   for (const [tabla, campos] of [
     ['gd_autenticadores', 'uid BIGINT UNSIGNED PRIMARY KEY, secreto VARBINARY(128) NOT NULL'],
+    ['gd_invitaciones_admin', `referencia CHAR(64) CHARACTER SET ascii PRIMARY KEY,
+      emisor BIGINT UNSIGNED NOT NULL, datos VARBINARY(1024) NOT NULL,
+      etapa ENUM('correo','qr') NOT NULL, intentos TINYINT UNSIGNED NOT NULL DEFAULT 0,
+      vence DATETIME NOT NULL, INDEX(vence), INDEX(emisor)`],
     ['gd_altas_admin', `sid CHAR(64) CHARACTER SET ascii PRIMARY KEY,
       referencia CHAR(64) CHARACTER SET ascii NOT NULL, datos VARBINARY(1024) NOT NULL,
       intentos TINYINT UNSIGNED NOT NULL DEFAULT 0, vence DATETIME NOT NULL, INDEX(vence),
@@ -82,6 +87,24 @@ async function iniciarAlta(req, res, usuario, correo, clave) {
   const hash = await hashearClaveParaBase(clave);
   const ticket = randomToken();
   const ref = digest(ticket);
+  if (req.body.enviarCorreo === true) {
+    // La invitación no depende de que el administrador permanezca conectado.
+    const sobre = sellar(JSON.stringify({ usuario, correo, hash }), 'correo:' + uid + ':' + ref);
+    await pool.execute(
+      "INSERT INTO gd_invitaciones_admin(referencia,emisor,datos,etapa,vence) VALUES (?,?,?,'correo',UTC_TIMESTAMP()+INTERVAL 30 MINUTE)",
+      [ref,uid,sobre],
+    );
+    const enviado = await mail.enviarCorreo(correo, 'Vincula tu autenticador al Gestor Documental',
+      'Tu usuario es ' + usuario + '. Abre este enlace de un solo uso en un equipo de confianza antes de 30 minutos. ' +
+      'Necesitarás la contraseña inicial que te entregará el administrador por separado. No reenvíes este mensaje.\n' +
+      FRONTEND_URL + '/login.html#altaAdmin=' + ticket);
+    if (!enviado.ok) {
+      await pool.execute('DELETE FROM gd_invitaciones_admin WHERE referencia=?', [ref]);
+      return error(res, 'No se pudo enviar la invitación. Revisa Mailjet y su remitente.', 503);
+    }
+    await registrarAuditoria(req, 'INVITACION_ADMIN', usuario);
+    return res.status(202).json({ status: 'invitado' });
+  }
   const datos = sellar(JSON.stringify({ usuario, correo, hash, secreto }), 'alta:' + sid + ':' + ref);
   const qr = imagen(usuario, secreto);
   await pool.execute(
@@ -99,24 +122,62 @@ async function cancelar(req, res) {
   res.sendStatus(204);
 }
 
-async function confirmar(req, res) {
-  const { sid, uid } = req.sesion;
+const vigente = `SELECT a.datos,a.emisor,a.intentos FROM gd_invitaciones_admin a
+  JOIN usuarios u ON u.id=a.emisor WHERE a.referencia=? AND a.etapa=? AND a.vence>UTC_TIMESTAMP()
+  AND u.rol='administrador' AND u.activo=1 AND u.debe_cambiar_clave=0 FOR UPDATE`;
+
+async function abrirInvitacion(req, res) {
+  const ref = digest(String(req.body?.ticket || ''));
+  const resultado = await transaction(async (db) => {
+    const [[row]] = await db.execute(vigente, [ref, 'correo']);
+    if (!row) return null;
+    const datos = JSON.parse(abrir(row.datos, 'correo:' + row.emisor + ':' + ref));
+    if (!(await verificarClaveContraBase(req.body?.clave, datos.hash))) {
+      if (row.intentos >= 4)
+        await db.execute('DELETE FROM gd_invitaciones_admin WHERE referencia=?', [ref]);
+      else await db.execute('UPDATE gd_invitaciones_admin SET intentos=intentos+1 WHERE referencia=?', [ref]);
+      return null;
+    }
+    const ticket = randomToken();
+    const next = digest(ticket);
+    datos.secreto = new Secret({ size: 20 }).base32;
+    const sobre = sellar(JSON.stringify(datos), 'qr:' + row.emisor + ':' + next);
+    const [r] = await db.execute(
+      "UPDATE gd_invitaciones_admin SET referencia=?,datos=?,etapa='qr',intentos=0,vence=UTC_TIMESTAMP()+INTERVAL 5 MINUTE WHERE referencia=? AND vence>UTC_TIMESTAMP()",
+      [next, sobre, ref]);
+    if (!r.affectedRows) return null;
+    return { usuario: datos.usuario, ticket, qr: imagen(datos.usuario, datos.secreto) };
+  });
+  if (!resultado) return error(res, 'Comprueba la contraseña inicial. El enlace también puede haber vencido o haberse usado.', 400);
+  res.json(resultado);
+}
+
+function vincular(req, res) {
+  return completarAlta(req, res, true);
+}
+function confirmar(req, res) {
+  return completarAlta(req, res, false);
+}
+async function completarAlta(req, res, remoto) {
+  const { sid, uid } = req.sesion || {};
   const ref = digest(String(req.body?.ticket || ''));
   const resultado = await transaction(async (db) => {
     const cupo = await hayCupo(db);
-    const [[alta]] = await db.execute(
+    const [[alta]] = remoto ? await db.execute(vigente, [ref, 'qr']) : await db.execute(
       `SELECT a.datos,a.intentos FROM gd_altas_admin a JOIN gd_sesiones s ON s.sid=a.sid
        JOIN usuarios u ON u.id=s.uid WHERE a.sid=? AND a.referencia=? AND a.vence>UTC_TIMESTAMP()
        AND s.uid=? AND s.vence>UTC_TIMESTAMP() AND u.rol='administrador' AND u.activo=1 FOR UPDATE`,
       [sid, ref, uid],
     );
     if (!alta) return { error: 'El QR venció o fue cancelado. Inicia el alta otra vez.' };
-    const quitar = () => db.execute('DELETE FROM gd_altas_admin WHERE sid=?', [sid]);
+    const quitar = () => remoto
+      ? db.execute('DELETE FROM gd_invitaciones_admin WHERE referencia=?', [ref])
+      : db.execute('DELETE FROM gd_altas_admin WHERE sid=?', [sid]);
     if (!cupo) {
       await quitar();
       return { error: lleno };
     }
-    const { usuario, correo, hash, secreto } = JSON.parse(abrir(alta.datos, 'alta:' + sid + ':' + ref));
+    const { usuario, correo, hash, secreto } = JSON.parse(abrir(alta.datos, remoto ? 'qr:' + alta.emisor + ':' + ref : 'alta:' + sid + ':' + ref));
     const paso = segundoFactor({ usuario_cedula: usuario, rol: 'administrador' }, req.body?.codigo, secreto);
     if (!Number.isSafeInteger(paso)) {
       const restantes = 4 - alta.intentos;
@@ -124,7 +185,8 @@ async function confirmar(req, res) {
         await quitar();
         return { error: 'Agotaste los intentos. Inicia el alta con otro QR.' };
       }
-      await db.execute('UPDATE gd_altas_admin SET intentos=intentos+1 WHERE sid=?', [sid]);
+      if (remoto) await db.execute('UPDATE gd_invitaciones_admin SET intentos=intentos+1 WHERE referencia=?', [ref]);
+      else await db.execute('UPDATE gd_altas_admin SET intentos=intentos+1 WHERE sid=?', [sid]);
       return { error: 'Código incorrecto. Intenta con un código nuevo. Intentos restantes: ' + restantes, restantes };
     }
     const [r] = await db.execute(
@@ -146,4 +208,4 @@ async function confirmar(req, res) {
   res.status(201).json({ status: 'success', id: resultado.id, usuario_cedula: resultado.usuario });
 }
 
-module.exports = { prepararTablas, iniciarAlta, confirmar, cancelar, buscarSecreto, hayCupo, lleno };
+module.exports = { abrirInvitacion, vincular, prepararTablas, iniciarAlta, confirmar, cancelar, buscarSecreto, hayCupo, lleno };

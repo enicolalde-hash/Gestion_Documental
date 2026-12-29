@@ -5,7 +5,7 @@
   let ultimoRolRenderPanel = null;
 
   const CACHE_TTL_MS = 45000;
-  const FETCH_TIMEOUT_MS = 10000;
+  const FETCH_TIMEOUT_MS = 25000;
 
   function obtenerUrlBackendLocal() {
     try {
@@ -256,6 +256,68 @@
     }
   }
 
+  async function operacionPanel(ruta, datos) {
+    const r = await fetchConTimeout('/api/usuarios/' + ruta, datos ? {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(datos),
+    } : {});
+    const respuesta = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(respuesta.mensaje || 'No se pudo completar la operación.');
+    return respuesta;
+  }
+
+  async function cargarSolicitudes(modal) {
+    const lista = modal.querySelector('#gdSolicitudes');
+    const estado = modal.querySelector('#gdEstadoSolicitudes');
+    const recargar = modal.querySelector('#gdRecargar');
+    recargar.disabled = true;
+    lista.replaceChildren();
+    estado.textContent = 'Consultando solicitudes…';
+    try {
+      const { solicitudes } = await operacionPanel('solicitudes');
+      estado.textContent = solicitudes.length ? '' : 'Sin solicitudes pendientes.';
+      for (const fila of solicitudes) {
+        const row = document.createElement('div');
+        row.className = 'gd-solicitud';
+        const info = document.createElement('span');
+        info.textContent = fila.correo + ' · ' + fila.rol;
+        const input = document.createElement('input');
+        input.value = fila.usuario;
+        input.maxLength = 64;
+        input.className = 'admin-input-row';
+        input.setAttribute('aria-label', 'Nombre de usuario para ' + fila.correo);
+        const aprobar = document.createElement('button');
+        const rechazar = document.createElement('button');
+        aprobar.className = 'admin-btn-save';
+        rechazar.className = 'admin-btn-delete';
+        aprobar.textContent = 'Aprobar';
+        rechazar.textContent = 'Rechazar';
+        async function resolver(aceptar) {
+          if (!aceptar && !confirm('¿Rechazar la solicitud de ' + fila.correo + '?')) return;
+          aprobar.disabled = rechazar.disabled = recargar.disabled = true;
+          try {
+            await operacionPanel(aceptar ? 'aprobar' : 'rechazar', {
+              solicitudId: fila.solicitudId, usuario: input.value.trim(),
+            });
+            row.remove();
+            estado.textContent = aceptar ? 'Invitación enviada. Vence en 30 minutos.' : 'Solicitud rechazada.';
+          } catch (e) {
+            estado.textContent = e.message;
+          } finally {
+            aprobar.disabled = rechazar.disabled = recargar.disabled = false;
+          }
+        }
+        aprobar.onclick = () => resolver(true);
+        rechazar.onclick = () => resolver(false);
+        row.append(info, input, aprobar, rechazar);
+        lista.append(row);
+      }
+    } catch (e) {
+      estado.textContent = e.message;
+    } finally {
+      recargar.disabled = false;
+    }
+  }
+
   window.abrirPestanaUnicaUsuariosAdmin = async function (forzarRecarga = false) {
     if (!esAdminSeguro()) {
       alert('⚠ Acceso denegado: solo el administrador puede gestionar usuarios.');
@@ -293,6 +355,10 @@
                     <button type="button" id="btnCerrarPestanaUsuarios" class="admin-btn-close">Cerrar</button>
                 </div>
                 <div id="gdFormUsuarios">
+                <section class="gd-pendientes">
+                  <div><b>Solicitudes pendientes</b><button class="admin-btn-close" type="button" id="gdRecargar">Actualizar</button></div>
+                  <p id="gdEstadoSolicitudes" role="status"></p><div id="gdSolicitudes"></div>
+                </section>
                 <div class="gd-cupo">Administradores activos <b>${lista.filter(u => u.rol === 'administrador' && Number(u.activo)).length} de 3</b></div>
                 <div class="admin-create-grid">
                     <input type="text" id="nuevoUsuarioNombre" placeholder="Nombre de usuario" class="admin-input-dark" />
@@ -304,6 +370,10 @@
                     </select>
                     <button type="button" id="btnCrearUsuarioAdmin" class="admin-btn-create">Crear</button>
                 </div>
+                <label class="gd-revalidar">Correo de la persona nueva
+                  <input type="email" class="admin-input-dark" id="gdCorreoNuevo" maxlength="254" placeholder="Opcional · para enviar invitación" autocomplete="off" />
+                </label>
+                <p id="gdReglaClave" aria-live="polite"></p>
                 <label class="gd-revalidar" hidden>Tu contraseña de administrador
                     <input type="password" id="gdClaveAdmin" autocomplete="current-password" class="admin-input-dark" />
                 </label>
@@ -331,6 +401,11 @@
       input.value = lista[i].usuario_cedula;
       input.title = lista[i].rol;
     });
+    modal.querySelector('#gdRecargar').onclick = () => cargarSolicitudes(modal);
+    cargarSolicitudes(modal);
+    const correo = modal.querySelector('#gdCorreoNuevo');
+    const inicial = modal.querySelector('#nuevoUsuarioClave');
+    const requisito = modal.querySelector('#gdReglaClave');
     const crear = modal.querySelector('#btnCrearUsuarioAdmin');
     const rolNuevo = modal.querySelector('#nuevoUsuarioRol');
     const claveActual = modal.querySelector('#gdClaveAdmin');
@@ -344,18 +419,36 @@
     const activos = lista.filter((u) => Number(u.activo) && u.rol === 'administrador').length;
     let ticket = '';
     let timer;
+    function actualizarClave() {
+      const pw = inicial.value;
+      const n = [...pw.trim()].length;
+      const bytes = new TextEncoder().encode(pw).length;
+      const distintos = new Set(pw.toLowerCase()).size;
+      const ok = n >= 15 && distintos >= 5 && bytes <= 72 && !pw.includes('\0');
+      requisito.textContent = inicial.disabled ? 'El titular elegirá su contraseña desde el enlace.' :
+        'Contraseña inicial · ' + n + ' de 15 caracteres mínimos · ' + distintos + ' de 5 distintos · ' + bytes + ' de 72 bytes máximos';
+      requisito.classList.toggle('gd-invalida', !inicial.disabled && Boolean(pw) && !ok);
+      return inicial.disabled || ok;
+    }
     function actualizarRol() {
       const admin = rolNuevo.value === 'administrador';
       const lleno = admin && activos >= 3;
+      const remoto = Boolean(correo.value.trim());
       mensaje.textContent = lleno
         ? 'Ya hay tres administradores activos. Desactiva una cuenta que no se utilice o elige otro rol.'
-        : admin ? 'La persona nueva debe tener su teléfono a mano para escanear el QR.' : '';
+        : admin ? (remoto ? 'Enviaremos un enlace privado para ver el QR. Entrega la clave inicial por otro medio.'
+          : 'Escanea el QR en persona o indica un correo para invitar a distancia.') : '';
       claveActual.parentElement.hidden = !admin || lleno;
-      claveActual.value = '';
-      crear.textContent = admin ? 'Generar QR' : 'Crear';
+      inicial.disabled = remoto && !admin;
+      if (inicial.disabled) inicial.value = '';
+      inicial.placeholder = inicial.disabled ? 'Se define al activar' : 'Clave inicial (15 o más)';
+      crear.textContent = remoto ? 'Invitar' : admin ? 'Generar QR' : 'Crear';
       crear.disabled = lleno;
+      actualizarClave();
     }
-    rolNuevo.onchange = actualizarRol;
+    rolNuevo.onchange = () => { claveActual.value = ''; actualizarRol(); };
+    correo.oninput = actualizarRol;
+    inicial.oninput = actualizarClave;
     actualizarRol();
 
     function limpiarAlta(anular) {
@@ -446,8 +539,15 @@
       const usuario = modal.querySelector('#nuevoUsuarioNombre').value.trim();
       const clave = modal.querySelector('#nuevoUsuarioClave');
       const rol = rolNuevo.value;
-      if (!usuario || !clave.value) {
-        mensaje.textContent = 'Ingresa el usuario y su contraseña inicial.';
+      actualizarRol();
+      const email = correo.value.trim();
+      if (!usuario || !correo.checkValidity() || (email && !email.includes('.'))) {
+        mensaje.textContent = 'Revisa el usuario y el correo de la persona nueva.';
+        return;
+      }
+      if (!actualizarClave()) {
+        mensaje.textContent = 'La clave inicial debe cumplir los tres requisitos indicados arriba.';
+        inicial.focus();
         return;
       }
       if (rol === 'administrador' && !claveActual.value) {
@@ -455,21 +555,36 @@
         claveActual.focus();
         return;
       }
-      crear.disabled = cerrar.disabled = rolNuevo.disabled = true;
+      correo.disabled = crear.disabled = cerrar.disabled = rolNuevo.disabled = true;
       try {
         const payload = { usuario_cedula: usuario, contrasena: clave.value, rol, activo: 1 };
         if (rol === 'administrador') payload.claveAdmin = claveActual.value;
-        const result = await enviarUsuarioMysql('POST', payload);
+        if (email) {
+          payload.correo = email;
+          payload.enviarCorreo = true;
+        }
+        let result;
+        if (email && rol !== 'administrador') {
+          result = { ok: true, data: await operacionPanel('invitar', { usuario, rol, correo: email }) };
+        } else result = await enviarUsuarioMysql('POST', payload);
         if (!result.ok) {
           mensaje.textContent = result.motivo;
           return;
         }
         clave.value = '';
         if (result.data.status === 'pendiente') mostrarQR(result.data);
-        else await terminar(false);
+        else if (result.data.status === 'invitado') {
+          modal.querySelector('#nuevoUsuarioNombre').value = '';
+          correo.value = '';
+          actualizarRol();
+          mensaje.textContent = 'Invitación enviada. El enlace vence en 30 minutos.' +
+            (rol === 'administrador' ? ' Entrega la clave inicial por otro medio.' : '');
+        } else await terminar(false);
+      } catch (e) {
+        mensaje.textContent = e.message;
       } finally {
         claveActual.value = '';
-        crear.disabled = cerrar.disabled = rolNuevo.disabled = false;
+        correo.disabled = crear.disabled = cerrar.disabled = rolNuevo.disabled = false;
       }
     };
 

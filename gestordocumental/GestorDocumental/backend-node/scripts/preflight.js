@@ -21,6 +21,7 @@ async function main() {
     'gd_mfa',
     'gd_autenticadores',
     'gd_altas_admin',
+    'gd_invitaciones_admin',
     'gd_limites',
     'gd_invitaciones',
     'gd_envios',
@@ -58,7 +59,7 @@ async function main() {
   check(fs.existsSync(__dirname + '/../../frontend_web/public/css/tailwind.css'), 'Interfaz y CSS disponibles');
   console.log(
     'Correo (configuración):',
-    ['ADMIN_EMAIL', 'MAILJET_API_KEY', 'MAILJET_SECRET_KEY'].every((k) => process.env[k])
+    ['MAILJET_FROM_EMAIL', 'MAILJET_API_KEY', 'MAILJET_SECRET_KEY'].every((k) => process.env[k])
       ? 'presente'
       : 'incompleta',
   );

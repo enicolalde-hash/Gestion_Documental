@@ -230,3 +230,15 @@
   .admin-modal-card .admin-create-grid, .admin-modal-card .admin-user-row { grid-template-columns: 1fr 1fr; }
   .gd-revalidar { flex-direction: column; align-items: stretch; }
 }
+.gd-pendientes { padding: 12px; margin-bottom: 16px; background: #f0f6ff; border-radius: 8px; font-size: 13px; }
+.gd-pendientes > div:first-child { display: flex; justify-content: space-between; align-items: center; }
+#gdEstadoSolicitudes { margin-top: 4px; }
+#gdSolicitudes { overflow-y: auto; max-height: 175px; }
+.gd-solicitud { display: grid; grid-template-columns: minmax(0,1.5fr) minmax(0,1fr) auto auto; gap: 6px; margin-top: 8px; align-items:center; overflow-wrap:anywhere; }
+#gdReglaClave { font-size: 12px; margin-bottom: 10px; color: #36587e; }
+#gdReglaClave.gd-invalida { color: #9f3015; }
+@media(max-width: 620px) { .gd-solicitud { grid-template-columns: 1fr 1fr; } }
+#vincularDialog { padding: 20px; margin: auto; max-width: min(440px,95vw); width: 100%; max-height: 94vh; overflow: auto; border: 0; border-radius: 12px; }
+#vincularDialog::backdrop { background: rgba(15,23,42,.68); }
+#vincularDialog canvas { margin:auto; width:auto; max-width:100%; height:auto; image-rendering:pixelated; }
+#vincularDialog [hidden] { display: none !important; }
